@@ -7,6 +7,8 @@ use std::task::{Context, Poll};
 
 #[cfg(feature = "outbound-rog-h3")]
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+#[cfg(feature = "outbound-rog-h3")]
+use tokio::sync::oneshot;
 
 #[cfg(feature = "outbound-rog-h3")]
 use crate::proxy::rog_h3::client::{ClientRecvBody, ClientSendBody};
@@ -16,19 +18,29 @@ use crate::proxy::rog_h3::frame::LpmDecoder;
 #[cfg(feature = "outbound-rog-h3")]
 pub struct RogH3Stream {
     inner: DuplexStream,
+    _drop_tx: oneshot::Sender<()>,
 }
 
 #[cfg(feature = "outbound-rog-h3")]
 impl RogH3Stream {
     pub fn new(recv: ClientRecvBody, send: ClientSendBody) -> Self {
         let (client_side, bridge_side) = tokio::io::duplex(64 * 1024);
-        spawn_bridge(recv, send, bridge_side);
-        Self { inner: client_side }
+        let (drop_tx, drop_rx) = oneshot::channel();
+        spawn_bridge(recv, send, bridge_side, drop_rx);
+        Self {
+            inner: client_side,
+            _drop_tx: drop_tx,
+        }
     }
 }
 
 #[cfg(feature = "outbound-rog-h3")]
-fn spawn_bridge(mut recv: ClientRecvBody, mut send: ClientSendBody, bridge: DuplexStream) {
+fn spawn_bridge(
+    mut recv: ClientRecvBody,
+    mut send: ClientSendBody,
+    bridge: DuplexStream,
+    mut drop_rx: oneshot::Receiver<()>,
+) {
     let (mut bridge_reader, mut bridge_writer) = tokio::io::split(bridge);
 
     // Downlink: H3/H2 LPM frames -> local stream reader
@@ -54,16 +66,24 @@ fn spawn_bridge(mut recv: ClientRecvBody, mut send: ClientSendBody, bridge: Dupl
                 }
             }
 
-            match recv.recv_chunk().await {
-                Ok(Some(chunk)) => {
-                    if !chunk.is_empty() {
-                        decoder.push(&chunk);
-                    }
+            tokio::select! {
+                _ = &mut drop_rx => {
+                    tracing::trace!("rog-h3 stream dropped by local caller");
+                    break 'downlink;
                 }
-                Ok(None) => break,
-                Err(e) => {
-                    tracing::debug!("rog-h3 downlink closed: {e}");
-                    break;
+                chunk_res = recv.recv_chunk() => {
+                    match chunk_res {
+                        Ok(Some(chunk)) => {
+                            if !chunk.is_empty() {
+                                decoder.push(&chunk);
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            tracing::debug!("rog-h3 downlink closed: {e}");
+                            break;
+                        }
+                    }
                 }
             }
         }

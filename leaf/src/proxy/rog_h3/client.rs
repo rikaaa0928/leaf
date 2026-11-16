@@ -1,13 +1,15 @@
 #[cfg(feature = "outbound-rog-h3")]
+use std::any::Any;
+#[cfg(feature = "outbound-rog-h3")]
 use std::io::{self, ErrorKind};
 #[cfg(feature = "outbound-rog-h3")]
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(feature = "outbound-rog-h3")]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[cfg(feature = "outbound-rog-h3")]
 use std::sync::Arc;
 #[cfg(feature = "outbound-rog-h3")]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "outbound-rog-h3")]
 use bytes::{Buf, Bytes};
@@ -40,6 +42,12 @@ const DEFAULT_H2_MAX_FRAME_SIZE: u32 = 64 * 1024;
 const DEFAULT_KEEP_ALIVE_INTERVAL_SECS: u64 = 25;
 #[cfg(feature = "outbound-rog-h3")]
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 45;
+#[cfg(feature = "outbound-rog-h3")]
+const H3_STALL_FALLBACK_THRESHOLD: usize = 2;
+#[cfg(feature = "outbound-rog-h3")]
+const H3_DATA_STALL_COOLDOWN: Duration = Duration::from_secs(120);
+#[cfg(feature = "outbound-rog-h3")]
+const H3_HANDSHAKE_FAIL_COOLDOWN: Duration = Duration::from_secs(60);
 
 #[cfg(feature = "outbound-rog-h3")]
 #[derive(Clone, Copy, Debug)]
@@ -113,19 +121,28 @@ pub enum ClientSendBodyInner {
 #[cfg(feature = "outbound-rog-h3")]
 pub struct ClientSendBody {
     inner: Option<ClientSendBodyInner>,
+    _conn_guard: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 #[cfg(feature = "outbound-rog-h3")]
 impl ClientSendBody {
-    pub fn new_h3(stream: h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>) -> Self {
+    pub fn new_h3(
+        stream: h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
+        conn_guard: Option<Arc<dyn Any + Send + Sync>>,
+    ) -> Self {
         Self {
             inner: Some(ClientSendBodyInner::H3(stream)),
+            _conn_guard: conn_guard,
         }
     }
 
-    pub fn new_h2(stream: h2::SendStream<Bytes>) -> Self {
+    pub fn new_h2(
+        stream: h2::SendStream<Bytes>,
+        conn_guard: Option<Arc<dyn Any + Send + Sync>>,
+    ) -> Self {
         Self {
             inner: Some(ClientSendBodyInner::H2(stream)),
+            _conn_guard: conn_guard,
         }
     }
 
@@ -220,30 +237,79 @@ impl Drop for ClientSendBody {
 #[cfg(feature = "outbound-rog-h3")]
 pub enum ClientRecvBody {
     H3 {
-        stream: h3::client::RequestStream<h3_quinn::RecvStream, Bytes>,
+        stream: Option<h3::client::RequestStream<h3_quinn::RecvStream, Bytes>>,
         headers_received: bool,
+        eof_reached: bool,
+        on_headers: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_unresponsive: Option<Arc<dyn Fn() + Send + Sync>>,
+        _conn_guard: Option<Arc<dyn Any + Send + Sync>>,
     },
     H2 {
         response_fut: Option<h2::client::ResponseFuture>,
         body: Option<h2::RecvStream>,
+        on_headers: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_unresponsive: Option<Arc<dyn Fn() + Send + Sync>>,
+        _conn_guard: Option<Arc<dyn Any + Send + Sync>>,
     },
 }
 
 #[cfg(feature = "outbound-rog-h3")]
 impl Drop for ClientRecvBody {
     fn drop(&mut self) {
-        if let ClientRecvBody::H2 { body, .. } = self {
-            if let Some(mut stream) = body.take() {
-                if !stream.is_end_stream() {
-                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                        handle.spawn(async move {
-                            let _ = timeout(Duration::from_secs(5), async move {
-                                while let Some(Ok(chunk)) = stream.data().await {
-                                    let _ = stream.flow_control().release_capacity(chunk.len());
-                                }
-                            })
-                            .await;
-                        });
+        match self {
+            ClientRecvBody::H3 {
+                stream,
+                headers_received,
+                eof_reached,
+                ..
+            } => {
+                if !*headers_received {
+                    // Client aborted/closed before server headers arrived: cancel only this
+                    // stream without evicting or killing the shared QUIC connection.
+                    if let Some(mut s) = stream.take() {
+                        s.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+                    }
+                } else if !*eof_reached {
+                    if let Some(mut s) = stream.take() {
+                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                            handle.spawn(async move {
+                                let _ = timeout(Duration::from_millis(1500), async move {
+                                    let mut drained = 0usize;
+                                    while let Ok(Some(mut buf)) = s.recv_data().await {
+                                        let len = buf.remaining();
+                                        buf.advance(len);
+                                        drained += len;
+                                        if drained > 64 * 1024 {
+                                            s.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+                                            return;
+                                        }
+                                    }
+                                    let _ = s.recv_trailers().await;
+                                })
+                                .await;
+                            });
+                        }
+                    }
+                }
+            }
+            ClientRecvBody::H2 { body, .. } => {
+                if let Some(mut stream) = body.take() {
+                    if !stream.is_end_stream() {
+                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                            handle.spawn(async move {
+                                let _ = timeout(Duration::from_millis(1500), async move {
+                                    let mut drained = 0usize;
+                                    while let Some(Ok(chunk)) = stream.data().await {
+                                        let _ = stream.flow_control().release_capacity(chunk.len());
+                                        drained += chunk.len();
+                                        if drained > 64 * 1024 {
+                                            break;
+                                        }
+                                    }
+                                })
+                                .await;
+                            });
+                        }
                     }
                 }
             }
@@ -258,23 +324,57 @@ impl ClientRecvBody {
             ClientRecvBody::H3 {
                 stream,
                 headers_received,
+                eof_reached,
+                on_headers,
+                on_unresponsive,
+                ..
             } => {
+                let s = stream
+                    .as_mut()
+                    .ok_or_else(|| io::Error::other("missing h3 recv stream"))?;
                 if !*headers_received {
-                    let resp = stream.recv_response().await.map_err(|e| {
-                        io::Error::new(
-                            ErrorKind::ConnectionAborted,
-                            format!("rog-h3 recv_response error: {e}"),
-                        )
-                    })?;
+                    let resp = match timeout(Duration::from_secs(8), s.recv_response()).await {
+                        Ok(Ok(r)) => r,
+                        Ok(Err(e)) => {
+                            if let Some(mut s) = stream.take() {
+                                s.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+                            }
+                            if let Some(cb) = on_unresponsive.take() {
+                                cb();
+                            }
+                            return Err(io::Error::new(
+                                ErrorKind::ConnectionAborted,
+                                format!("rog-h3 recv_response error: {e}"),
+                            ));
+                        }
+                        Err(_) => {
+                            if let Some(mut s) = stream.take() {
+                                s.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+                            }
+                            if let Some(cb) = on_unresponsive.take() {
+                                cb();
+                            }
+                            return Err(io::Error::new(
+                                ErrorKind::TimedOut,
+                                "rog-h3 recv_response timed out",
+                            ));
+                        }
+                    };
                     if resp.status() != ::http::StatusCode::OK {
+                        *eof_reached = true;
+                        *on_unresponsive = None;
                         return Err(io::Error::new(
                             ErrorKind::PermissionDenied,
                             format!("rog-h3 server returned HTTP {}", resp.status()),
                         ));
                     }
                     *headers_received = true;
+                    *on_unresponsive = None;
+                    if let Some(cb) = on_headers.take() {
+                        cb();
+                    }
                 }
-                match stream.recv_data().await {
+                match s.recv_data().await {
                     Ok(Some(mut buf)) => {
                         let len = buf.remaining();
                         if len == 0 {
@@ -283,29 +383,62 @@ impl ClientRecvBody {
                             Ok(Some(buf.copy_to_bytes(len)))
                         }
                     }
-                    Ok(None) => Ok(None),
-                    Err(e) => Err(io::Error::new(
-                        ErrorKind::ConnectionReset,
-                        format!("rog-h3 recv_data error: {e}"),
-                    )),
+                    Ok(None) => {
+                        let _ = s.recv_trailers().await;
+                        *eof_reached = true;
+                        Ok(None)
+                    }
+                    Err(e) => {
+                        *eof_reached = true;
+                        Err(io::Error::new(
+                            ErrorKind::ConnectionReset,
+                            format!("rog-h3 recv_data error: {e}"),
+                        ))
+                    }
                 }
             }
-            ClientRecvBody::H2 { response_fut, body } => {
+            ClientRecvBody::H2 {
+                response_fut,
+                body,
+                on_headers,
+                on_unresponsive,
+                ..
+            } => {
                 if body.is_none() {
                     let fut = response_fut
                         .take()
                         .ok_or_else(|| io::Error::other("missing h2 response future"))?;
-                    let resp = fut.await.map_err(|e| {
-                        io::Error::new(
-                            ErrorKind::ConnectionAborted,
-                            format!("rog-h3 (h2) response header error: {e}"),
-                        )
-                    })?;
+                    let resp = match timeout(Duration::from_secs(8), fut).await {
+                        Ok(Ok(r)) => r,
+                        Ok(Err(e)) => {
+                            if let Some(cb) = on_unresponsive.take() {
+                                cb();
+                            }
+                            return Err(io::Error::new(
+                                ErrorKind::ConnectionAborted,
+                                format!("rog-h3 (h2) response header error: {e}"),
+                            ));
+                        }
+                        Err(_) => {
+                            if let Some(cb) = on_unresponsive.take() {
+                                cb();
+                            }
+                            return Err(io::Error::new(
+                                ErrorKind::TimedOut,
+                                "rog-h3 (h2) response header timed out",
+                            ));
+                        }
+                    };
                     if resp.status() != ::http::StatusCode::OK {
+                        *on_unresponsive = None;
                         return Err(io::Error::new(
                             ErrorKind::PermissionDenied,
                             format!("rog-h3 (h2) server returned HTTP {}", resp.status()),
                         ));
+                    }
+                    *on_unresponsive = None;
+                    if let Some(cb) = on_headers.take() {
+                        cb();
                     }
                     *body = Some(resp.into_body());
                 }
@@ -334,6 +467,52 @@ enum ActiveClientConn {
 }
 
 #[cfg(feature = "outbound-rog-h3")]
+struct ConnKeepAlive {
+    _conn: ActiveClientConn,
+    _endpoint: Option<quinn::Endpoint>,
+}
+
+#[cfg(feature = "outbound-rog-h3")]
+#[derive(Clone)]
+struct PooledClientConn {
+    id: u64,
+    conn: ActiveClientConn,
+    quinn_conn: Option<quinn::Connection>,
+    keep_alive: Arc<ConnKeepAlive>,
+    is_h3: bool,
+}
+
+#[cfg(feature = "outbound-rog-h3")]
+impl PooledClientConn {
+    fn new(
+        id: u64,
+        conn: ActiveClientConn,
+        quinn_conn: Option<quinn::Connection>,
+        endpoint: Option<quinn::Endpoint>,
+        is_h3: bool,
+    ) -> Self {
+        let keep_alive = Arc::new(ConnKeepAlive {
+            _conn: conn.clone(),
+            _endpoint: endpoint,
+        });
+        Self {
+            id,
+            conn,
+            quinn_conn,
+            keep_alive,
+            is_h3,
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        match self.quinn_conn {
+            Some(ref qc) => qc.close_reason().is_none(),
+            None => true,
+        }
+    }
+}
+
+#[cfg(feature = "outbound-rog-h3")]
 pub struct RogH3Connector {
     host: String,
     port: u16,
@@ -343,8 +522,13 @@ pub struct RogH3Connector {
     dns_client: SyncDnsClient,
     quic_client_config: quinn::ClientConfig,
     tls_client_config_h2: Arc<rustls::ClientConfig>,
-    pool: Vec<Arc<Mutex<Option<ActiveClientConn>>>>,
+    pool: Vec<Arc<Mutex<Option<PooledClientConn>>>>,
     rr_index: AtomicUsize,
+    next_conn_id: AtomicU64,
+    start_instant: Instant,
+    consecutive_h3_stalls: Arc<AtomicUsize>,
+    last_stalled_conn_id: Arc<AtomicU64>,
+    h3_cooldown_until_ms: Arc<AtomicU64>,
 }
 
 #[cfg(feature = "outbound-rog-h3")]
@@ -413,7 +597,26 @@ impl RogH3Connector {
             tls_client_config_h2: tls_h2,
             pool,
             rr_index: AtomicUsize::new(0),
+            next_conn_id: AtomicU64::new(1),
+            start_instant: Instant::now(),
+            consecutive_h3_stalls: Arc::new(AtomicUsize::new(0)),
+            last_stalled_conn_id: Arc::new(AtomicU64::new(0)),
+            h3_cooldown_until_ms: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.start_instant.elapsed().as_millis() as u64
+    }
+
+    fn is_h3_in_cooldown(&self) -> bool {
+        let until = self.h3_cooldown_until_ms.load(Ordering::Relaxed);
+        until > 0 && self.elapsed_ms() < until
+    }
+
+    fn enter_h3_cooldown(&self, duration: Duration) {
+        let until = self.elapsed_ms().saturating_add(duration.as_millis() as u64);
+        self.h3_cooldown_until_ms.store(until, Ordering::Relaxed);
     }
 
     fn build_rustls_client_config(alpn: Vec<Vec<u8>>) -> io::Result<rustls::ClientConfig> {
@@ -474,7 +677,14 @@ impl RogH3Connector {
         }
     }
 
-    async fn establish_quinn_h3(&self, addrs: &[SocketAddr]) -> io::Result<ActiveClientConn> {
+    async fn establish_quinn_h3(
+        &self,
+        addrs: &[SocketAddr],
+    ) -> io::Result<(
+        ActiveClientConn,
+        quinn::Connection,
+        Option<quinn::Endpoint>,
+    )> {
         let dial_timeout = Duration::from_secs(*crate::option::OUTBOUND_DIAL_TIMEOUT);
         let mut last_err = None;
 
@@ -524,9 +734,11 @@ impl RogH3Connector {
 
             match timeout(dial_timeout, connecting).await {
                 Ok(Ok(quinn_conn)) => {
-                    let h3_quinn_conn = h3_quinn::Connection::new(quinn_conn);
+                    let h3_quinn_conn = h3_quinn::Connection::new(quinn_conn.clone());
+                    let mut h3_builder = h3::client::builder();
+                    h3_builder.send_grease(false);
                     let (mut driver, send_request) =
-                        match timeout(dial_timeout, h3::client::new(h3_quinn_conn)).await {
+                        match timeout(dial_timeout, h3_builder.build(h3_quinn_conn)).await {
                             Ok(Ok(pair)) => pair,
                             Ok(Err(e)) => {
                                 last_err = Some(io::Error::other(format!(
@@ -544,7 +756,6 @@ impl RogH3Connector {
                         };
 
                     tokio::spawn(async move {
-                        let _keep_endpoint_alive = endpoint;
                         let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
                     });
 
@@ -552,7 +763,11 @@ impl RogH3Connector {
                         "rog-h3 (QUIC) connection established to {} ({})",
                         self.authority, remote_addr
                     );
-                    return Ok(ActiveClientConn::H3(send_request));
+                    return Ok((
+                        ActiveClientConn::H3(send_request),
+                        quinn_conn,
+                        Some(endpoint),
+                    ));
                 }
                 Ok(Err(e)) => {
                     last_err = Some(io::Error::other(format!(
@@ -638,16 +853,29 @@ impl RogH3Connector {
         Ok(ActiveClientConn::H2(sender))
     }
 
-    async fn create_new_connection(&self) -> io::Result<ActiveClientConn> {
-        let addrs = self.resolve_target_addrs().await?;
+    async fn create_new_connection(&self) -> io::Result<PooledClientConn> {
+        let mut addrs = self.resolve_target_addrs().await?;
+        let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        if addrs.len() > 1 {
+            let rot = (id.saturating_sub(1) as usize) % addrs.len();
+            addrs.rotate_left(rot);
+        }
+        if self.is_h3_in_cooldown() {
+            let conn = self.establish_h2(&addrs).await?;
+            return Ok(PooledClientConn::new(id, conn, None, None, false));
+        }
         match self.establish_quinn_h3(&addrs).await {
-            Ok(conn) => Ok(conn),
+            Ok((conn, quinn_conn, ep)) => {
+                Ok(PooledClientConn::new(id, conn, Some(quinn_conn), ep, true))
+            }
             Err(h3_err) => {
                 warn!(
                     "rog-h3 QUIC connection to {} failed ({}), falling back to HTTP/2 over TLS",
                     self.authority, h3_err
                 );
-                self.establish_h2(&addrs).await
+                let conn = self.establish_h2(&addrs).await?;
+                self.enter_h3_cooldown(H3_HANDSHAKE_FAIL_COOLDOWN);
+                Ok(PooledClientConn::new(id, conn, None, None, false))
             }
         }
     }
@@ -665,11 +893,74 @@ impl RogH3Connector {
 
     async fn try_open_on_conn(
         &self,
-        conn: &mut ActiveClientConn,
+        slot: &Arc<Mutex<Option<PooledClientConn>>>,
+        pooled: &mut PooledClientConn,
         path: &str,
     ) -> io::Result<(ClientRecvBody, ClientSendBody)> {
+        if !pooled.is_alive() {
+            return Err(io::Error::new(
+                ErrorKind::ConnectionReset,
+                "pooled connection already closed",
+            ));
+        }
+
         let req = self.build_post_request(path)?;
-        match conn {
+        let slot_ref = slot.clone();
+        let conn_id = pooled.id;
+        let is_h3 = pooled.is_h3;
+        let authority = self.authority.clone();
+        let start_instant = self.start_instant;
+        let h3_stalls = self.consecutive_h3_stalls.clone();
+        let last_stalled_conn_id = self.last_stalled_conn_id.clone();
+        let h3_cooldown_until_ms = self.h3_cooldown_until_ms.clone();
+
+        let on_headers: Arc<dyn Fn() + Send + Sync> = if is_h3 {
+            let h3_stalls = h3_stalls.clone();
+            Arc::new(move || {
+                h3_stalls.store(0, Ordering::Relaxed);
+            })
+        } else {
+            Arc::new(|| {})
+        };
+
+        let on_unresponsive: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            // Only evict the connection from the pool slot so new streams open a fresh
+            // connection; in-flight healthy streams keep their own ConnKeepAlive guard and
+            // are not terminated by a sibling stream's stall/timeout.
+            if let Ok(mut guard) = slot_ref.try_lock() {
+                if guard.as_ref().map(|c| c.id) == Some(conn_id) {
+                    *guard = None;
+                }
+            } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let slot_async = slot_ref.clone();
+                handle.spawn(async move {
+                    let mut guard = slot_async.lock().await;
+                    if guard.as_ref().map(|c| c.id) == Some(conn_id) {
+                        *guard = None;
+                    }
+                });
+            }
+
+            if is_h3 && last_stalled_conn_id.swap(conn_id, Ordering::AcqRel) != conn_id {
+                let stalls = h3_stalls.fetch_add(1, Ordering::Relaxed) + 1;
+                if stalls >= H3_STALL_FALLBACK_THRESHOLD {
+                    let until = (start_instant.elapsed().as_millis() as u64)
+                        .saturating_add(H3_DATA_STALL_COOLDOWN.as_millis() as u64);
+                    h3_cooldown_until_ms.store(until, Ordering::Relaxed);
+                    h3_stalls.store(0, Ordering::Relaxed);
+                    warn!(
+                        "rog-h3 QUIC {} stalled {} consecutive times after handshake; switching to HTTP/2 over TLS fallback for {}s",
+                        authority,
+                        stalls,
+                        H3_DATA_STALL_COOLDOWN.as_secs()
+                    );
+                }
+            }
+        });
+
+        let conn_guard: Arc<dyn Any + Send + Sync> = pooled.keep_alive.clone();
+
+        match &mut pooled.conn {
             ActiveClientConn::H3(sender) => {
                 let stream = sender.send_request(req).await.map_err(|e| {
                     io::Error::new(
@@ -680,10 +971,14 @@ impl RogH3Connector {
                 let (send, recv) = stream.split();
                 Ok((
                     ClientRecvBody::H3 {
-                        stream: recv,
+                        stream: Some(recv),
                         headers_received: false,
+                        eof_reached: false,
+                        on_headers: Some(on_headers),
+                        on_unresponsive: Some(on_unresponsive),
+                        _conn_guard: Some(conn_guard.clone()),
                     },
-                    ClientSendBody::new_h3(send),
+                    ClientSendBody::new_h3(send, Some(conn_guard)),
                 ))
             }
             ActiveClientConn::H2(sender) => {
@@ -705,33 +1000,67 @@ impl RogH3Connector {
                     ClientRecvBody::H2 {
                         response_fut: Some(resp_fut),
                         body: None,
+                        on_headers: Some(on_headers),
+                        on_unresponsive: Some(on_unresponsive),
+                        _conn_guard: Some(conn_guard.clone()),
                     },
-                    ClientSendBody::new_h2(send_stream),
+                    ClientSendBody::new_h2(send_stream, Some(conn_guard)),
                 ))
             }
         }
     }
 
-    pub async fn open_bidi_stream(&self, path: &str) -> io::Result<(ClientRecvBody, ClientSendBody)> {
-        let idx = self.rr_index.fetch_add(1, Ordering::Relaxed) % self.pool.len();
-        let slot = &self.pool[idx];
+    async fn clear_slot_if_same(&self, slot: &Arc<Mutex<Option<PooledClientConn>>>, conn_id: u64) {
+        let mut guard = slot.lock().await;
+        if guard.as_ref().map(|c| c.id) == Some(conn_id) {
+            *guard = None;
+        }
+    }
 
-        let existing = { slot.lock().await.clone() };
-        if let Some(mut conn) = existing {
-            if let Ok(pair) = self.try_open_on_conn(&mut conn, path).await {
-                return Ok(pair);
+    pub async fn open_bidi_stream(&self, path: &str) -> io::Result<(ClientRecvBody, ClientSendBody)> {
+        let start = self.rr_index.fetch_add(1, Ordering::Relaxed) % self.pool.len();
+
+        // Fast pass: reuse any unlocked, alive pooled slot before blocking on connection setup.
+        for offset in 0..self.pool.len() {
+            let slot = &self.pool[(start + offset) % self.pool.len()];
+            let existing = match slot.try_lock() {
+                Ok(mut guard) => {
+                    if let Some(ref conn) = *guard {
+                        if conn.is_alive() {
+                            Some(conn.clone())
+                        } else {
+                            *guard = None;
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => None,
+            };
+            if let Some(mut conn) = existing {
+                let conn_id = conn.id;
+                if let Ok(pair) = self.try_open_on_conn(slot, &mut conn, path).await {
+                    return Ok(pair);
+                }
+                self.clear_slot_if_same(slot, conn_id).await;
             }
         }
 
+        // Slow pass: serialize connection creation on the chosen slot.
+        let slot = &self.pool[start];
         let mut guard = slot.lock().await;
         if let Some(ref mut conn) = *guard {
-            if let Ok(pair) = self.try_open_on_conn(conn, path).await {
-                return Ok(pair);
+            if conn.is_alive() {
+                if let Ok(pair) = self.try_open_on_conn(slot, conn, path).await {
+                    return Ok(pair);
+                }
             }
+            *guard = None;
         }
 
         let mut fresh_conn = self.create_new_connection().await?;
-        let pair = self.try_open_on_conn(&mut fresh_conn, path).await?;
+        let pair = self.try_open_on_conn(slot, &mut fresh_conn, path).await?;
         *guard = Some(fresh_conn);
         Ok(pair)
     }
