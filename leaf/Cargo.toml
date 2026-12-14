@@ -360,8 +360,6 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["fs", "sync", "io-util", "net", "time", "rt", "rt-multi-thread"] }
 
 [build-dependencies]
-cc = "1.2"
-bindgen = "0.72"
 protobuf-codegen = "=3.6.0"
 protoc-bin-vendored = "3.2"
 tonic-prost-build = "0.14.10"

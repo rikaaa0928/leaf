@@ -22,6 +22,7 @@ fn log_out(data: &[u8]) {
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             ASL_LEVEL_NOTICE as i32,
+            b"%s\0".as_ptr().cast(),
             s.as_c_str().as_ptr(),
         )
     };
@@ -41,6 +42,7 @@ fn log_out(data: &[u8]) {
         let _ = __android_log_print(
             android_LogPriority_ANDROID_LOG_VERBOSE as std::os::raw::c_int,
             tag.as_c_str().as_ptr(),
+            b"%s\0".as_ptr().cast(),
             s.as_c_str().as_ptr(),
         );
     }
