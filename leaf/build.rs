@@ -135,7 +135,20 @@ fn main() {
         || std::env::var("CARGO_FEATURE_OUTBOUND_ROG_TCP").is_ok()
     {
         if std::path::Path::new("src/proxy/rog/proto/rog.proto").exists() {
-            tonic_prost_build::compile_protos("src/proxy/rog/proto/rog.proto").unwrap();
+            let mut config = tonic_prost_build::Config::new();
+            config.bytes([
+                ".moe.rikaaa0928.rog.StreamReq",
+                ".moe.rikaaa0928.rog.StreamRes",
+                ".moe.rikaaa0928.rog.UdpReq",
+                ".moe.rikaaa0928.rog.UdpRes",
+            ]);
+            tonic_prost_build::configure()
+                .compile_with_config(
+                    config,
+                    &["src/proxy/rog/proto/rog.proto"],
+                    &["src/proxy/rog/proto"],
+                )
+                .unwrap();
         }
     }
 }

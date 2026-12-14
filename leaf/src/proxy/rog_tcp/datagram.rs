@@ -4,6 +4,8 @@ use std::io;
 #[cfg(feature = "outbound-rog-tcp")]
 use async_trait::async_trait;
 #[cfg(feature = "outbound-rog-tcp")]
+use bytes::Bytes;
+#[cfg(feature = "outbound-rog-tcp")]
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 
 #[cfg(feature = "outbound-rog-tcp")]
@@ -75,10 +77,10 @@ where
         if let Some(enc) = &res.src_addr {
             res.src_addr = Some(decrypt_field(enc, &self.password)?);
         }
-        res.payload = decrypt_bytes(&res.payload, &self.password)?;
+        let payload = decrypt_bytes(&res.payload, &self.password)?;
 
-        let payload_len = std::cmp::min(res.payload.len(), buf.len());
-        buf[..payload_len].copy_from_slice(&res.payload[..payload_len]);
+        let payload_len = std::cmp::min(payload.len(), buf.len());
+        buf[..payload_len].copy_from_slice(&payload[..payload_len]);
 
         let addr = match (res.dst_addr, res.dst_port) {
             (Some(addr), Some(port)) => match addr.parse() {
@@ -116,7 +118,7 @@ where
 
         let mut req = UdpReq {
             auth: self.password.clone(),
-            payload: Some(buf.to_vec()),
+            payload: Some(Bytes::from(encrypt_bytes(buf, &self.password)?)),
             dst_addr: Some(addr),
             dst_port: Some(port),
             src_addr: Some("0.0.0.0".to_string()),
@@ -129,9 +131,6 @@ where
         }
         if let Some(value) = &req.src_addr {
             req.src_addr = Some(encrypt_field(value, &self.password)?);
-        }
-        if let Some(payload) = &req.payload {
-            req.payload = Some(encrypt_bytes(payload, &self.password)?);
         }
 
         write_frame(&mut self.writer, &req).await?;

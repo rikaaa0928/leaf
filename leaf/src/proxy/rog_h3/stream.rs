@@ -6,6 +6,8 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 #[cfg(feature = "outbound-rog-h3")]
+use bytes::BytesMut;
+#[cfg(feature = "outbound-rog-h3")]
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 #[cfg(feature = "outbound-rog-h3")]
 use tokio::sync::oneshot;
@@ -14,6 +16,9 @@ use tokio::sync::oneshot;
 use crate::proxy::rog_h3::client::{ClientRecvBody, ClientSendBody};
 #[cfg(feature = "outbound-rog-h3")]
 use crate::proxy::rog_h3::frame::LpmDecoder;
+
+#[cfg(feature = "outbound-rog-h3")]
+const TCP_IO_BUFFER_SIZE: usize = 64 * 1024 - 16;
 
 #[cfg(feature = "outbound-rog-h3")]
 pub struct RogH3Stream {
@@ -75,7 +80,7 @@ fn spawn_bridge(
                     match chunk_res {
                         Ok(Some(chunk)) => {
                             if !chunk.is_empty() {
-                                decoder.push(&chunk);
+                                decoder.push_bytes(chunk);
                             }
                         }
                         Ok(None) => break,
@@ -92,7 +97,8 @@ fn spawn_bridge(
 
     // Uplink: local stream writer -> H3/H2 LPM frames
     tokio::spawn(async move {
-        let mut buf = vec![0u8; 32 * 1024];
+        let mut buf = vec![0u8; TCP_IO_BUFFER_SIZE];
+        let mut scratch = BytesMut::with_capacity(TCP_IO_BUFFER_SIZE + 5);
         loop {
             let n = match bridge_reader.read(&mut buf).await {
                 Ok(n) => n,
@@ -104,7 +110,7 @@ fn spawn_bridge(
             if n == 0 {
                 break;
             }
-            if let Err(e) = send.send_lpm_payload(&buf[..n]).await {
+            if let Err(e) = send.send_lpm_payload_with_scratch(&mut scratch, &buf[..n]).await {
                 tracing::debug!("rog-h3 uplink send error: {e}");
                 break;
             }

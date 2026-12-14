@@ -5,18 +5,22 @@ use std::io::{self, ErrorKind};
 #[cfg(feature = "outbound-rog-h3")]
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(feature = "outbound-rog-h3")]
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(feature = "outbound-rog-h3")]
 use std::sync::Arc;
 #[cfg(feature = "outbound-rog-h3")]
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "outbound-rog-h3")]
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 #[cfg(feature = "outbound-rog-h3")]
-use rustls::pki_types::ServerName;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+#[cfg(feature = "outbound-rog-h3")]
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 #[cfg(feature = "outbound-rog-h3")]
 use tokio::sync::Mutex;
+#[cfg(feature = "outbound-rog-h3")]
+use tokio::task::JoinSet;
 #[cfg(feature = "outbound-rog-h3")]
 use tokio::time::timeout;
 #[cfg(feature = "outbound-rog-h3")]
@@ -26,8 +30,8 @@ use tracing::{debug, info, warn};
 use crate::app::SyncDnsClient;
 #[cfg(feature = "outbound-rog-h3")]
 use crate::proxy::rog_h3::frame::{
-    encode_lpm_frame, encode_tcp_handshake_frame, encode_udp_handshake_frame, H3_RAW_STREAM_PATH,
-    H3_RAW_UDP_PATH,
+    encode_lpm_frame, encode_lpm_frame_into, encode_tcp_handshake_frame,
+    encode_udp_handshake_frame, H3_RAW_STREAM_PATH, H3_RAW_UDP_PATH,
 };
 #[cfg(feature = "outbound-rog-h3")]
 use crate::proxy::*;
@@ -35,9 +39,11 @@ use crate::proxy::*;
 #[cfg(feature = "outbound-rog-h3")]
 const DEFAULT_H3_STREAM_WINDOW: u32 = 8 * 1024 * 1024;
 #[cfg(feature = "outbound-rog-h3")]
-const DEFAULT_H3_CONN_WINDOW: u32 = 16 * 1024 * 1024;
+const DEFAULT_H3_CONN_WINDOW: u32 = 32 * 1024 * 1024;
 #[cfg(feature = "outbound-rog-h3")]
 const DEFAULT_H2_MAX_FRAME_SIZE: u32 = 64 * 1024;
+#[cfg(feature = "outbound-rog-h3")]
+const DEFAULT_MAX_CONCURRENT_STREAMS: u32 = 512;
 #[cfg(feature = "outbound-rog-h3")]
 const DEFAULT_KEEP_ALIVE_INTERVAL_SECS: u64 = 25;
 #[cfg(feature = "outbound-rog-h3")]
@@ -48,6 +54,66 @@ const H3_STALL_FALLBACK_THRESHOLD: usize = 2;
 const H3_DATA_STALL_COOLDOWN: Duration = Duration::from_secs(120);
 #[cfg(feature = "outbound-rog-h3")]
 const H3_HANDSHAKE_FAIL_COOLDOWN: Duration = Duration::from_secs(60);
+
+#[cfg(feature = "outbound-rog-h3")]
+#[derive(Debug)]
+struct NoCertVerification;
+
+#[cfg(feature = "outbound-rog-h3")]
+impl ServerCertVerifier for NoCertVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        #[cfg(feature = "rustls-tls-aws-lc")]
+        {
+            rustls::crypto::aws_lc_rs::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+        #[cfg(not(feature = "rustls-tls-aws-lc"))]
+        {
+            #[allow(deprecated)]
+            rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+}
+
+#[cfg(feature = "outbound-rog-h3")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransportScheme {
+    HttpsOrH3,
+    H3Insecure,
+    HttpCleartext,
+}
 
 #[cfg(feature = "outbound-rog-h3")]
 #[derive(Clone, Copy, Debug)]
@@ -191,11 +257,24 @@ impl ClientSendBody {
         }
     }
 
+    #[allow(dead_code)]
     pub async fn send_lpm_payload(&mut self, payload: &[u8]) -> io::Result<()> {
         if payload.is_empty() {
             return Ok(());
         }
         let frame = encode_lpm_frame(payload);
+        self.send_raw_bytes(frame).await
+    }
+
+    pub async fn send_lpm_payload_with_scratch(
+        &mut self,
+        scratch: &mut BytesMut,
+        payload: &[u8],
+    ) -> io::Result<()> {
+        if payload.is_empty() {
+            return Ok(());
+        }
+        let frame = encode_lpm_frame_into(scratch, payload);
         self.send_raw_bytes(frame).await
     }
 
@@ -271,24 +350,7 @@ impl Drop for ClientRecvBody {
                     }
                 } else if !*eof_reached {
                     if let Some(mut s) = stream.take() {
-                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                            handle.spawn(async move {
-                                let _ = timeout(Duration::from_millis(1500), async move {
-                                    let mut drained = 0usize;
-                                    while let Ok(Some(mut buf)) = s.recv_data().await {
-                                        let len = buf.remaining();
-                                        buf.advance(len);
-                                        drained += len;
-                                        if drained > 64 * 1024 {
-                                            s.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
-                                            return;
-                                        }
-                                    }
-                                    let _ = s.recv_trailers().await;
-                                })
-                                .await;
-                            });
-                        }
+                        s.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
                     }
                 }
             }
@@ -297,12 +359,12 @@ impl Drop for ClientRecvBody {
                     if !stream.is_end_stream() {
                         if let Ok(handle) = tokio::runtime::Handle::try_current() {
                             handle.spawn(async move {
-                                let _ = timeout(Duration::from_millis(1500), async move {
+                                let _ = timeout(Duration::from_millis(200), async move {
                                     let mut drained = 0usize;
                                     while let Some(Ok(chunk)) = stream.data().await {
                                         let _ = stream.flow_control().release_capacity(chunk.len());
                                         drained += chunk.len();
-                                        if drained > 64 * 1024 {
+                                        if drained > 16 * 1024 {
                                             break;
                                         }
                                     }
@@ -478,6 +540,7 @@ struct PooledClientConn {
     id: u64,
     conn: ActiveClientConn,
     quinn_conn: Option<quinn::Connection>,
+    h2_alive: Option<Arc<AtomicBool>>,
     keep_alive: Arc<ConnKeepAlive>,
     is_h3: bool,
 }
@@ -488,6 +551,7 @@ impl PooledClientConn {
         id: u64,
         conn: ActiveClientConn,
         quinn_conn: Option<quinn::Connection>,
+        h2_alive: Option<Arc<AtomicBool>>,
         endpoint: Option<quinn::Endpoint>,
         is_h3: bool,
     ) -> Self {
@@ -499,15 +563,87 @@ impl PooledClientConn {
             id,
             conn,
             quinn_conn,
+            h2_alive,
             keep_alive,
             is_h3,
         }
     }
 
     fn is_alive(&self) -> bool {
+        if let Some(ref alive) = self.h2_alive {
+            if !alive.load(Ordering::Acquire) {
+                return false;
+            }
+        }
         match self.quinn_conn {
             Some(ref qc) => qc.close_reason().is_none(),
             None => true,
+        }
+    }
+}
+
+#[cfg(feature = "outbound-rog-h3")]
+fn spawn_h2_driver<T>(
+    mut conn: h2::client::Connection<T>,
+    authority: String,
+    keep_alive_interval: Option<Duration>,
+    keep_alive_timeout: Duration,
+    label: &'static str,
+) -> Arc<AtomicBool>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let alive = Arc::new(AtomicBool::new(true));
+    let alive_clone = alive.clone();
+    let ping_pong = conn.ping_pong();
+    tokio::spawn(async move {
+        let mut ping_fut = std::pin::pin!(async move {
+            let (Some(mut pp), Some(interval_dur)) = (ping_pong, keep_alive_interval) else {
+                std::future::pending::<()>().await;
+                return Ok::<(), String>(());
+            };
+            let mut ticker = tokio::time::interval(interval_dur);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                match timeout(keep_alive_timeout, pp.ping(h2::Ping::opaque())).await {
+                    Ok(Ok(_pong)) => {}
+                    Ok(Err(e)) => return Err(format!("ping failed: {e}")),
+                    Err(_) => {
+                        return Err(format!("ping timed out after {:?}", keep_alive_timeout));
+                    }
+                }
+            }
+        });
+
+        tokio::select! {
+            res = &mut conn => {
+                if let Err(e) = res {
+                    debug!("rog-h3 {label} connection closed ({authority}): {e}");
+                }
+            }
+            Err(reason) = &mut ping_fut => {
+                warn!("rog-h3 {label} keepalive {reason} ({authority}); closing dead connection");
+            }
+        }
+        alive_clone.store(false, Ordering::Release);
+    });
+    alive
+}
+
+#[cfg(feature = "outbound-rog-h3")]
+struct H3PoolSlot {
+    conn: Mutex<Option<PooledClientConn>>,
+    connect_lock: Mutex<()>,
+}
+
+#[cfg(feature = "outbound-rog-h3")]
+impl H3PoolSlot {
+    fn new() -> Self {
+        Self {
+            conn: Mutex::new(None),
+            connect_lock: Mutex::new(()),
         }
     }
 }
@@ -517,12 +653,16 @@ pub struct RogH3Connector {
     host: String,
     port: u16,
     authority: String,
+    scheme: TransportScheme,
+    force_h2: bool,
+    fallback_h2: bool,
     password: String,
     custom_connector: bool,
+    client_options: ClientOptions,
     dns_client: SyncDnsClient,
-    quic_client_config: quinn::ClientConfig,
+    quic_client_config: Option<quinn::ClientConfig>,
     tls_client_config_h2: Arc<rustls::ClientConfig>,
-    pool: Vec<Arc<Mutex<Option<PooledClientConn>>>>,
+    pool: Vec<Arc<H3PoolSlot>>,
     rr_index: AtomicUsize,
     next_conn_id: AtomicU64,
     start_instant: Instant,
@@ -546,7 +686,28 @@ impl RogH3Connector {
         client_options: ClientOptions,
         dns_client: SyncDnsClient,
     ) -> io::Result<Self> {
-        let host = address.trim_matches(['[', ']']).to_string();
+        let trimmed = address.trim();
+        let (scheme, force_h2, fallback_h2, raw_host) = if let Some(rest) =
+            trimmed.strip_prefix("h2://")
+        {
+            (TransportScheme::HttpsOrH3, true, false, rest)
+        } else if let Some(rest) = trimmed
+            .strip_prefix("h2c://")
+            .or_else(|| trimmed.strip_prefix("http://"))
+        {
+            (TransportScheme::HttpCleartext, true, false, rest)
+        } else if let Some(rest) = trimmed.strip_prefix("h3c://") {
+            (TransportScheme::H3Insecure, false, true, rest)
+        } else if let Some(rest) = trimmed
+            .strip_prefix("h3://")
+            .or_else(|| trimmed.strip_prefix("https://"))
+        {
+            (TransportScheme::HttpsOrH3, false, true, rest)
+        } else {
+            (TransportScheme::HttpsOrH3, false, true, trimmed)
+        };
+
+        let host = raw_host.trim_matches(['[', ']', '/']).to_string();
         if host.is_empty() {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -559,39 +720,55 @@ impl RogH3Connector {
             format!("{host}:{port}")
         };
 
-        let tls_h3 = Self::build_rustls_client_config(vec![b"h3".to_vec()])?;
-        let tls_h2 = Arc::new(Self::build_rustls_client_config(vec![b"h2".to_vec()])?);
+        let insecure = scheme == TransportScheme::H3Insecure;
+        let tls_h3 = Self::build_rustls_client_config(insecure, vec![b"h3".to_vec()])?;
+        let tls_h2 = Arc::new(Self::build_rustls_client_config(insecure, vec![b"h2".to_vec()])?);
 
-        let quic_tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls_h3)
-            .map_err(|e| io::Error::new(ErrorKind::InvalidInput, format!("quic tls error: {e}")))?;
-        let mut quic_client_config = quinn::ClientConfig::new(Arc::new(quic_tls));
-
-        let mut transport = quinn::TransportConfig::default();
-        let idle_timeout = client_options.effective_max_idle_timeout();
-        transport.max_idle_timeout(idle_timeout.try_into().ok());
-        transport.keep_alive_interval(client_options.effective_keep_alive_interval());
-        transport.receive_window(quinn::VarInt::from_u32(DEFAULT_H3_CONN_WINDOW));
-        transport.stream_receive_window(quinn::VarInt::from_u32(DEFAULT_H3_STREAM_WINDOW));
-        transport.send_window(u64::from(DEFAULT_H3_CONN_WINDOW));
-        transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
-        quic_client_config.transport_config(Arc::new(transport));
+        let quic_client_config = if scheme != TransportScheme::HttpCleartext && !force_h2 {
+            let quic_tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls_h3).map_err(
+                |e| io::Error::new(ErrorKind::InvalidInput, format!("quic tls error: {e}")),
+            )?;
+            let mut quic_cfg = quinn::ClientConfig::new(Arc::new(quic_tls));
+            let mut transport = quinn::TransportConfig::default();
+            let idle_timeout = client_options.effective_max_idle_timeout();
+            transport.max_idle_timeout(idle_timeout.try_into().ok());
+            transport.keep_alive_interval(client_options.effective_keep_alive_interval());
+            transport.receive_window(quinn::VarInt::from_u32(DEFAULT_H3_CONN_WINDOW));
+            transport.stream_receive_window(quinn::VarInt::from_u32(DEFAULT_H3_STREAM_WINDOW));
+            transport.send_window(u64::from(DEFAULT_H3_CONN_WINDOW));
+            transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(
+                DEFAULT_MAX_CONCURRENT_STREAMS,
+            ));
+            transport
+                .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+            quic_cfg.transport_config(Arc::new(transport));
+            Some(quic_cfg)
+        } else {
+            None
+        };
 
         let pool_size = if cfg!(any(target_os = "android", target_os = "ios")) {
             1
+        } else if force_h2 {
+            4
         } else {
             2
         };
         let mut pool = Vec::with_capacity(pool_size);
         for _ in 0..pool_size {
-            pool.push(Arc::new(Mutex::new(None)));
+            pool.push(Arc::new(H3PoolSlot::new()));
         }
 
         Ok(Self {
             host,
             port,
             authority,
+            scheme,
+            force_h2,
+            fallback_h2,
             password,
             custom_connector,
+            client_options,
             dns_client,
             quic_client_config,
             tls_client_config_h2: tls_h2,
@@ -619,20 +796,34 @@ impl RogH3Connector {
         self.h3_cooldown_until_ms.store(until, Ordering::Relaxed);
     }
 
-    fn build_rustls_client_config(alpn: Vec<Vec<u8>>) -> io::Result<rustls::ClientConfig> {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
+    fn build_rustls_client_config(
+        insecure: bool,
+        alpn: Vec<Vec<u8>>,
+    ) -> io::Result<rustls::ClientConfig> {
         #[cfg(feature = "rustls-tls-aws-lc")]
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         #[cfg(not(feature = "rustls-tls-aws-lc"))]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = {
+            #[allow(deprecated)]
+            Arc::new(rustls::crypto::ring::default_provider())
+        };
 
-        let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e.to_string()))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let mut cfg = if insecure {
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e.to_string()))?
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(NoCertVerification))
+                .with_no_client_auth()
+        } else {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e.to_string()))?
+                .with_root_certificates(roots)
+                .with_no_client_auth()
+        };
         cfg.alpn_protocols = alpn;
         Ok(cfg)
     }
@@ -666,7 +857,9 @@ impl RogH3Connector {
                 .collect())
         } else {
             let addrs: Vec<SocketAddr> =
-                tokio::net::lookup_host((self.host.as_str(), self.port)).await?.collect();
+                tokio::net::lookup_host((self.host.as_str(), self.port))
+                    .await?
+                    .collect();
             if addrs.is_empty() {
                 return Err(io::Error::new(
                     ErrorKind::NotFound,
@@ -677,6 +870,71 @@ impl RogH3Connector {
         }
     }
 
+    async fn connect_single_quinn_h3(
+        client_config: quinn::ClientConfig,
+        remote_addr: SocketAddr,
+        host: String,
+        authority: String,
+        dial_timeout: Duration,
+    ) -> io::Result<(
+        ActiveClientConn,
+        quinn::Connection,
+        Option<quinn::Endpoint>,
+    )> {
+        let bind_indicator = if remote_addr.is_ipv4() {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        } else {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        };
+
+        let udp_socket = crate::proxy::new_udp_socket(&bind_indicator).await?;
+        let std_socket = udp_socket.into_std()?;
+
+        let mut endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            std_socket,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .map_err(|e| io::Error::other(format!("quinn endpoint error: {e}")))?;
+        endpoint.set_default_client_config(client_config);
+
+        let connecting = endpoint
+            .connect(remote_addr, &host)
+            .map_err(|e| io::Error::other(format!("quinn connect init error: {e}")))?;
+        let quinn_conn = timeout(dial_timeout, connecting)
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    ErrorKind::TimedOut,
+                    format!("quinn handshake to {} timed out", remote_addr),
+                )
+            })?
+            .map_err(|e| io::Error::other(format!("quinn handshake to {} failed: {e}", remote_addr)))?;
+
+        let h3_quinn_conn = h3_quinn::Connection::new(quinn_conn.clone());
+        let mut h3_builder = h3::client::builder();
+        h3_builder.send_grease(false);
+        let (mut driver, send_request) = timeout(dial_timeout, h3_builder.build(h3_quinn_conn))
+            .await
+            .map_err(|_| io::Error::new(ErrorKind::TimedOut, "h3 client handshake timed out"))?
+            .map_err(|e| io::Error::other(format!("h3 client handshake error: {e}")))?;
+
+        tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+
+        info!(
+            "rog-h3 (QUIC) connection established to {} ({})",
+            authority, remote_addr
+        );
+        Ok((
+            ActiveClientConn::H3(send_request),
+            quinn_conn,
+            Some(endpoint),
+        ))
+    }
+
     async fn establish_quinn_h3(
         &self,
         addrs: &[SocketAddr],
@@ -685,101 +943,83 @@ impl RogH3Connector {
         quinn::Connection,
         Option<quinn::Endpoint>,
     )> {
+        let client_cfg = self
+            .quic_client_config
+            .as_ref()
+            .ok_or_else(|| io::Error::other("QUIC config not initialized"))?
+            .clone();
+        if addrs.is_empty() {
+            return Err(io::Error::other("no usable address for QUIC H3"));
+        }
         let dial_timeout = Duration::from_secs(*crate::option::OUTBOUND_DIAL_TIMEOUT);
+        if addrs.len() == 1 {
+            return Self::connect_single_quinn_h3(
+                client_cfg,
+                addrs[0],
+                self.host.clone(),
+                self.authority.clone(),
+                dial_timeout,
+            )
+            .await;
+        }
+
+        // Happy Eyeballs staggered race (150ms stagger) so an unreachable IPv6/IPv4 path
+        // does not stall QUIC handshake for the full dial_timeout.
+        let mut join_set = JoinSet::new();
+        let mut iter = addrs.iter().copied();
+        if let Some(addr) = iter.next() {
+            join_set.spawn(Self::connect_single_quinn_h3(
+                client_cfg.clone(),
+                addr,
+                self.host.clone(),
+                self.authority.clone(),
+                dial_timeout,
+            ));
+        }
+
         let mut last_err = None;
-
-        for &remote_addr in addrs {
-            let bind_indicator = if remote_addr.is_ipv4() {
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        let stagger = Duration::from_millis(150);
+        loop {
+            if let Some(next_addr) = iter.next() {
+                tokio::select! {
+                    biased;
+                    res = join_set.join_next() => {
+                        match res {
+                            Some(Ok(Ok(ok))) => {
+                                join_set.abort_all();
+                                return Ok(ok);
+                            }
+                            Some(Ok(Err(e))) => last_err = Some(e),
+                            Some(Err(e)) => last_err = Some(io::Error::other(e.to_string())),
+                            None => {}
+                        }
+                        join_set.spawn(Self::connect_single_quinn_h3(
+                            client_cfg.clone(),
+                            next_addr,
+                            self.host.clone(),
+                            self.authority.clone(),
+                            dial_timeout,
+                        ));
+                    }
+                    _ = tokio::time::sleep(stagger) => {
+                        join_set.spawn(Self::connect_single_quinn_h3(
+                            client_cfg.clone(),
+                            next_addr,
+                            self.host.clone(),
+                            self.authority.clone(),
+                            dial_timeout,
+                        ));
+                    }
+                }
             } else {
-                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-            };
-
-            let udp_socket = match self.new_udp_socket(&bind_indicator).await {
-                Ok(s) => s,
-                Err(e) => {
-                    last_err = Some(e);
-                    continue;
-                }
-            };
-            let std_socket = match udp_socket.into_std() {
-                Ok(s) => s,
-                Err(e) => {
-                    last_err = Some(e);
-                    continue;
-                }
-            };
-
-            let mut endpoint = match quinn::Endpoint::new(
-                quinn::EndpointConfig::default(),
-                None,
-                std_socket,
-                Arc::new(quinn::TokioRuntime),
-            ) {
-                Ok(ep) => ep,
-                Err(e) => {
-                    last_err = Some(io::Error::other(format!("quinn endpoint error: {e}")));
-                    continue;
-                }
-            };
-            endpoint.set_default_client_config(self.quic_client_config.clone());
-
-            let connecting = match endpoint.connect(remote_addr, &self.host) {
-                Ok(c) => c,
-                Err(e) => {
-                    last_err = Some(io::Error::other(format!("quinn connect init error: {e}")));
-                    continue;
-                }
-            };
-
-            match timeout(dial_timeout, connecting).await {
-                Ok(Ok(quinn_conn)) => {
-                    let h3_quinn_conn = h3_quinn::Connection::new(quinn_conn.clone());
-                    let mut h3_builder = h3::client::builder();
-                    h3_builder.send_grease(false);
-                    let (mut driver, send_request) =
-                        match timeout(dial_timeout, h3_builder.build(h3_quinn_conn)).await {
-                            Ok(Ok(pair)) => pair,
-                            Ok(Err(e)) => {
-                                last_err = Some(io::Error::other(format!(
-                                    "h3 client handshake error: {e}"
-                                )));
-                                continue;
-                            }
-                            Err(_) => {
-                                last_err = Some(io::Error::new(
-                                    ErrorKind::TimedOut,
-                                    "h3 client handshake timed out",
-                                ));
-                                continue;
-                            }
-                        };
-
-                    tokio::spawn(async move {
-                        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
-                    });
-
-                    info!(
-                        "rog-h3 (QUIC) connection established to {} ({})",
-                        self.authority, remote_addr
-                    );
-                    return Ok((
-                        ActiveClientConn::H3(send_request),
-                        quinn_conn,
-                        Some(endpoint),
-                    ));
-                }
-                Ok(Err(e)) => {
-                    last_err = Some(io::Error::other(format!(
-                        "quinn handshake to {} failed: {e}",
-                        remote_addr
-                    )));
-                }
-                Err(_) => {
-                    last_err = Some(io::Error::new(
-                        ErrorKind::TimedOut,
-                        format!("quinn handshake to {} timed out", remote_addr),
-                    ));
+                match join_set.join_next().await {
+                    Some(Ok(Ok(ok))) => {
+                        join_set.abort_all();
+                        return Ok(ok);
+                    }
+                    Some(Ok(Err(e))) => last_err = Some(e),
+                    Some(Err(e)) => last_err = Some(io::Error::other(e.to_string())),
+                    None => break,
                 }
             }
         }
@@ -787,7 +1027,12 @@ impl RogH3Connector {
         Err(last_err.unwrap_or_else(|| io::Error::other("no usable address for QUIC H3")))
     }
 
-    async fn establish_h2(&self, addrs: &[SocketAddr]) -> io::Result<ActiveClientConn> {
+    async fn establish_h2(
+        &self,
+        addrs: &[SocketAddr],
+        use_tls: bool,
+        is_fallback: bool,
+    ) -> io::Result<(ActiveClientConn, Arc<AtomicBool>)> {
         let dial_timeout = Duration::from_secs(*crate::option::OUTBOUND_DIAL_TIMEOUT);
         let tcp_stream: AnyStream = if self.custom_connector {
             self.new_tcp_stream(self.dns_client.clone(), &self.host, &self.port)
@@ -799,6 +1044,22 @@ impl RogH3Connector {
                 match timeout(dial_timeout, tokio::net::TcpStream::connect(remote_addr)).await {
                     Ok(Ok(s)) => {
                         let _ = s.set_nodelay(true);
+                        let (ka_time, ka_interval) = if self.client_options.keep_alive_while_idle {
+                            (Duration::from_secs(20), Duration::from_secs(5))
+                        } else {
+                            (Duration::from_secs(60), Duration::from_secs(10))
+                        };
+                        let ka = socket2::TcpKeepalive::new()
+                            .with_time(ka_time)
+                            .with_interval(ka_interval);
+                        #[cfg(not(target_os = "windows"))]
+                        let ka = ka.with_retries(3);
+                        let sock_ref = socket2::SockRef::from(&s);
+                        let _ = sock_ref.set_tcp_keepalive(&ka);
+                        #[cfg(any(target_os = "android", target_os = "linux"))]
+                        if self.client_options.keep_alive_while_idle {
+                            let _ = sock_ref.set_tcp_user_timeout(Some(Duration::from_secs(35)));
+                        }
                         connected = Some(Box::new(s) as AnyStream);
                         break;
                     }
@@ -827,30 +1088,57 @@ impl RogH3Connector {
             .initial_connection_window_size(DEFAULT_H3_CONN_WINDOW)
             .max_frame_size(DEFAULT_H2_MAX_FRAME_SIZE);
 
-        let connector = tokio_rustls::TlsConnector::from(self.tls_client_config_h2.clone());
-        let server_name = ServerName::try_from(self.host.clone())
-            .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "invalid TLS server name"))?;
-        let tls_stream = timeout(dial_timeout, connector.connect(server_name, tcp_stream))
-            .await
-            .map_err(|_| io::Error::new(ErrorKind::TimedOut, "TLS handshake timeout"))?
-            .map_err(|e| io::Error::other(format!("TLS handshake error: {e}")))?;
+        let keep_alive_interval = self.client_options.effective_keep_alive_interval();
+        let ping_timeout =
+            Duration::from_secs(self.client_options.keep_alive_timeout_secs.clamp(1, 10));
 
-        let (sender, conn) = timeout(dial_timeout, h2_builder.handshake(tls_stream))
-            .await
-            .map_err(|_| io::Error::new(ErrorKind::TimedOut, "h2 handshake timeout"))?
-            .map_err(|e| io::Error::other(format!("h2 handshake error: {e}")))?;
+        if use_tls {
+            let connector = tokio_rustls::TlsConnector::from(self.tls_client_config_h2.clone());
+            let server_name = ServerName::try_from(self.host.clone())
+                .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "invalid TLS server name"))?;
+            let tls_stream = timeout(dial_timeout, connector.connect(server_name, tcp_stream))
+                .await
+                .map_err(|_| io::Error::new(ErrorKind::TimedOut, "TLS handshake timeout"))?
+                .map_err(|e| io::Error::other(format!("TLS handshake error: {e}")))?;
 
-        tokio::spawn(async move {
-            if let Err(e) = conn.await {
-                debug!("rog-h3 H2 fallback connection closed: {e}");
-            }
-        });
+            let (sender, conn) = timeout(dial_timeout, h2_builder.handshake(tls_stream))
+                .await
+                .map_err(|_| io::Error::new(ErrorKind::TimedOut, "h2 handshake timeout"))?
+                .map_err(|e| io::Error::other(format!("h2 handshake error: {e}")))?;
 
-        info!(
-            "rog-h3 H2 (TLS fallback) connection established to {}",
-            self.authority
-        );
-        Ok(ActiveClientConn::H2(sender))
+            let label = if is_fallback {
+                "H2 fallback TLS"
+            } else {
+                "H2 TLS"
+            };
+            let alive = spawn_h2_driver(
+                conn,
+                self.authority.clone(),
+                keep_alive_interval,
+                ping_timeout,
+                label,
+            );
+            info!(
+                "rog-h3 {label} connection established to {}",
+                self.authority
+            );
+            Ok((ActiveClientConn::H2(sender), alive))
+        } else {
+            let (sender, conn) = timeout(dial_timeout, h2_builder.handshake(tcp_stream))
+                .await
+                .map_err(|_| io::Error::new(ErrorKind::TimedOut, "h2c handshake timeout"))?
+                .map_err(|e| io::Error::other(format!("h2c handshake error: {e}")))?;
+
+            let alive = spawn_h2_driver(
+                conn,
+                self.authority.clone(),
+                keep_alive_interval,
+                ping_timeout,
+                "H2c",
+            );
+            info!("rog-h3 H2c connection established to {}", self.authority);
+            Ok((ActiveClientConn::H2(sender), alive))
+        }
     }
 
     async fn create_new_connection(&self) -> io::Result<PooledClientConn> {
@@ -860,28 +1148,65 @@ impl RogH3Connector {
             let rot = (id.saturating_sub(1) as usize) % addrs.len();
             addrs.rotate_left(rot);
         }
-        if self.is_h3_in_cooldown() {
-            let conn = self.establish_h2(&addrs).await?;
-            return Ok(PooledClientConn::new(id, conn, None, None, false));
-        }
-        match self.establish_quinn_h3(&addrs).await {
-            Ok((conn, quinn_conn, ep)) => {
-                Ok(PooledClientConn::new(id, conn, Some(quinn_conn), ep, true))
+        match self.scheme {
+            TransportScheme::HttpCleartext => {
+                let (conn, alive) = self.establish_h2(&addrs, false, false).await?;
+                Ok(PooledClientConn::new(id, conn, None, Some(alive), None, false))
             }
-            Err(h3_err) => {
-                warn!(
-                    "rog-h3 QUIC connection to {} failed ({}), falling back to HTTP/2 over TLS",
-                    self.authority, h3_err
-                );
-                let conn = self.establish_h2(&addrs).await?;
-                self.enter_h3_cooldown(H3_HANDSHAKE_FAIL_COOLDOWN);
-                Ok(PooledClientConn::new(id, conn, None, None, false))
+            TransportScheme::HttpsOrH3 | TransportScheme::H3Insecure => {
+                if self.force_h2 || (self.fallback_h2 && self.is_h3_in_cooldown()) {
+                    let is_fallback = !self.force_h2;
+                    let (conn, alive) = self.establish_h2(&addrs, true, is_fallback).await?;
+                    return Ok(PooledClientConn::new(
+                        id,
+                        conn,
+                        None,
+                        Some(alive),
+                        None,
+                        false,
+                    ));
+                }
+                match self.establish_quinn_h3(&addrs).await {
+                    Ok((conn, quinn_conn, ep)) => Ok(PooledClientConn::new(
+                        id,
+                        conn,
+                        Some(quinn_conn),
+                        None,
+                        ep,
+                        true,
+                    )),
+                    Err(h3_err) => {
+                        if self.fallback_h2 {
+                            warn!(
+                                "rog-h3 QUIC connection to {} failed ({}), falling back to HTTP/2 over TLS",
+                                self.authority, h3_err
+                            );
+                            let (conn, alive) = self.establish_h2(&addrs, true, true).await?;
+                            self.enter_h3_cooldown(H3_HANDSHAKE_FAIL_COOLDOWN);
+                            Ok(PooledClientConn::new(
+                                id,
+                                conn,
+                                None,
+                                Some(alive),
+                                None,
+                                false,
+                            ))
+                        } else {
+                            Err(h3_err)
+                        }
+                    }
+                }
             }
         }
     }
 
     fn build_post_request(&self, path: &str) -> io::Result<::http::Request<()>> {
-        let uri = format!("https://{}{path}", self.authority);
+        let scheme_str = if self.scheme == TransportScheme::HttpCleartext {
+            "http"
+        } else {
+            "https"
+        };
+        let uri = format!("{scheme_str}://{}{path}", self.authority);
         ::http::Request::builder()
             .method(::http::Method::POST)
             .uri(uri)
@@ -893,7 +1218,7 @@ impl RogH3Connector {
 
     async fn try_open_on_conn(
         &self,
-        slot: &Arc<Mutex<Option<PooledClientConn>>>,
+        slot: &Arc<H3PoolSlot>,
         pooled: &mut PooledClientConn,
         path: &str,
     ) -> io::Result<(ClientRecvBody, ClientSendBody)> {
@@ -908,6 +1233,8 @@ impl RogH3Connector {
         let slot_ref = slot.clone();
         let conn_id = pooled.id;
         let is_h3 = pooled.is_h3;
+        let force_h2 = self.force_h2;
+        let fallback_h2 = self.fallback_h2;
         let authority = self.authority.clone();
         let start_instant = self.start_instant;
         let h3_stalls = self.consecutive_h3_stalls.clone();
@@ -927,21 +1254,25 @@ impl RogH3Connector {
             // Only evict the connection from the pool slot so new streams open a fresh
             // connection; in-flight healthy streams keep their own ConnKeepAlive guard and
             // are not terminated by a sibling stream's stall/timeout.
-            if let Ok(mut guard) = slot_ref.try_lock() {
+            if let Ok(mut guard) = slot_ref.conn.try_lock() {
                 if guard.as_ref().map(|c| c.id) == Some(conn_id) {
                     *guard = None;
                 }
             } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let slot_async = slot_ref.clone();
                 handle.spawn(async move {
-                    let mut guard = slot_async.lock().await;
+                    let mut guard = slot_async.conn.lock().await;
                     if guard.as_ref().map(|c| c.id) == Some(conn_id) {
                         *guard = None;
                     }
                 });
             }
 
-            if is_h3 && last_stalled_conn_id.swap(conn_id, Ordering::AcqRel) != conn_id {
+            if is_h3
+                && !force_h2
+                && fallback_h2
+                && last_stalled_conn_id.swap(conn_id, Ordering::AcqRel) != conn_id
+            {
                 let stalls = h3_stalls.fetch_add(1, Ordering::Relaxed) + 1;
                 if stalls >= H3_STALL_FALLBACK_THRESHOLD {
                     let until = (start_instant.elapsed().as_millis() as u64)
@@ -1010,8 +1341,8 @@ impl RogH3Connector {
         }
     }
 
-    async fn clear_slot_if_same(&self, slot: &Arc<Mutex<Option<PooledClientConn>>>, conn_id: u64) {
-        let mut guard = slot.lock().await;
+    async fn clear_slot_if_same(&self, slot: &Arc<H3PoolSlot>, conn_id: u64) {
+        let mut guard = slot.conn.lock().await;
         if guard.as_ref().map(|c| c.id) == Some(conn_id) {
             *guard = None;
         }
@@ -1020,23 +1351,21 @@ impl RogH3Connector {
     pub async fn open_bidi_stream(&self, path: &str) -> io::Result<(ClientRecvBody, ClientSendBody)> {
         let start = self.rr_index.fetch_add(1, Ordering::Relaxed) % self.pool.len();
 
-        // Fast pass: reuse any unlocked, alive pooled slot before blocking on connection setup.
+        // Fast pass: reuse any unlocked, alive pooled slot without holding locks across I/O.
         for offset in 0..self.pool.len() {
             let slot = &self.pool[(start + offset) % self.pool.len()];
-            let existing = match slot.try_lock() {
-                Ok(mut guard) => {
-                    if let Some(ref conn) = *guard {
-                        if conn.is_alive() {
-                            Some(conn.clone())
-                        } else {
-                            *guard = None;
-                            None
-                        }
+            let existing = {
+                let mut guard = slot.conn.lock().await;
+                if let Some(ref conn) = *guard {
+                    if conn.is_alive() {
+                        Some(conn.clone())
                     } else {
+                        *guard = None;
                         None
                     }
+                } else {
+                    None
                 }
-                Err(_) => None,
             };
             if let Some(mut conn) = existing {
                 let conn_id = conn.id;
@@ -1047,21 +1376,33 @@ impl RogH3Connector {
             }
         }
 
-        // Slow pass: serialize connection creation on the chosen slot.
+        // Slow pass: serialize connection setup on this shard only without holding `slot.conn`.
         let slot = &self.pool[start];
-        let mut guard = slot.lock().await;
-        if let Some(ref mut conn) = *guard {
-            if conn.is_alive() {
-                if let Ok(pair) = self.try_open_on_conn(slot, conn, path).await {
-                    return Ok(pair);
+        let _connect_guard = slot.connect_lock.lock().await;
+        let existing_after_lock = {
+            let mut guard = slot.conn.lock().await;
+            if let Some(ref conn) = *guard {
+                if conn.is_alive() {
+                    Some(conn.clone())
+                } else {
+                    *guard = None;
+                    None
                 }
+            } else {
+                None
             }
-            *guard = None;
+        };
+        if let Some(mut conn) = existing_after_lock {
+            let conn_id = conn.id;
+            if let Ok(pair) = self.try_open_on_conn(slot, &mut conn, path).await {
+                return Ok(pair);
+            }
+            self.clear_slot_if_same(slot, conn_id).await;
         }
 
         let mut fresh_conn = self.create_new_connection().await?;
         let pair = self.try_open_on_conn(slot, &mut fresh_conn, path).await?;
-        *guard = Some(fresh_conn);
+        *slot.conn.lock().await = Some(fresh_conn);
         Ok(pair)
     }
 
@@ -1085,5 +1426,129 @@ impl RogH3Connector {
         let hs_frame = encode_udp_handshake_frame(&self.password, src_host, src_port)?;
         send.send_raw_bytes(hs_frame).await?;
         Ok((recv, send))
+    }
+}
+
+#[cfg(all(test, feature = "outbound-rog-h3"))]
+mod tests {
+    use super::*;
+    use crate::app::dns_client::DnsClient;
+    use std::sync::Arc;
+    use tokio::sync::RwLock as TokioRwLock;
+
+    fn dummy_dns_client() -> SyncDnsClient {
+        let mut dns_cfg = crate::config::Dns::new();
+        dns_cfg.servers.push("1.1.1.1".to_string());
+        let mf = protobuf::MessageField::some(dns_cfg);
+        Arc::new(TokioRwLock::new(DnsClient::new(&mf).unwrap()))
+    }
+
+    #[tokio::test]
+    async fn test_rog_h3_scheme_h2_and_ping_watchdog() {
+        // Silent H2c server that completes handshake then stops answering PINGs
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut h2_conn = h2::server::handshake(sock).await.unwrap();
+            let _req = h2_conn.accept().await;
+            // Intentionally drop driver / stop polling so PING times out
+            std::future::pending::<()>().await;
+        });
+
+        let opts = ClientOptions::new(true, 1, 1, Some(true));
+        let connector = RogH3Connector::new(
+            format!("h2c://127.0.0.1"),
+            port,
+            "pw".to_string(),
+            false,
+            opts,
+            dummy_dns_client(),
+        )
+        .unwrap();
+        assert!(connector.force_h2);
+        assert_eq!(connector.scheme, TransportScheme::HttpCleartext);
+
+        let (_recv, _send) = connector
+            .open_bidi_stream(H3_RAW_STREAM_PATH)
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(2400)).await;
+        let slot = connector.pool[0].conn.lock().await;
+        if let Some(ref conn) = *slot {
+            assert!(
+                !conn.is_alive(),
+                "timed-out h2 connection should be marked dead by PING watchdog"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_rog_h3_happy_eyeballs_fast_failover() {
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_der = certified.cert.der().clone();
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()),
+        );
+
+        #[cfg(feature = "rustls-tls-aws-lc")]
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        #[cfg(not(feature = "rustls-tls-aws-lc"))]
+        let provider = {
+            #[allow(deprecated)]
+            Arc::new(rustls::crypto::ring::default_provider())
+        };
+        let mut tls_srv = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        tls_srv.alpn_protocols = vec![b"h3".to_vec()];
+        let quic_srv = quinn::ServerConfig::with_crypto(Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(tls_srv).unwrap(),
+        ));
+        let server_ep = quinn::Endpoint::server(quic_srv, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let working_addr = server_ep.local_addr().unwrap();
+
+        let _srv_task = tokio::spawn(async move {
+            if let Some(incoming) = server_ep.accept().await {
+                if let Ok(conn) = incoming.await {
+                    let mut h3_conn: h3::server::Connection<h3_quinn::Connection, Bytes> =
+                        h3::server::builder()
+                            .build(h3_quinn::Connection::new(conn))
+                            .await
+                            .unwrap();
+                    let _ = h3_conn.accept().await;
+                    std::future::pending::<()>().await;
+                }
+            }
+        });
+
+        let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let blackhole_addr = blackhole.local_addr().unwrap();
+
+        let connector = RogH3Connector::new(
+            "h3c://localhost".to_string(),
+            working_addr.port(),
+            "pw".to_string(),
+            false,
+            ClientOptions::default(),
+            dummy_dns_client(),
+        )
+        .unwrap();
+
+        let started = Instant::now();
+        let (_conn, _qconn, _ep) = connector
+            .establish_quinn_h3(&[blackhole_addr, working_addr])
+            .await
+            .expect("Happy Eyeballs should fail over to working QUIC address");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "Happy Eyeballs failover took too long: {:?}",
+            started.elapsed()
+        );
     }
 }

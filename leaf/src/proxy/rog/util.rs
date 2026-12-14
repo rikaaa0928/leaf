@@ -86,6 +86,39 @@ async fn connect_tcp(
 }
 
 #[cfg(feature = "outbound-rog")]
+pub fn format_endpoint(address: &str, port: u16) -> String {
+    let trimmed = address.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let authority = trimmed
+            .split_once("://")
+            .map(|(_, rest)| rest.trim_end_matches('/'))
+            .unwrap_or(trimmed);
+        let has_port = if let Some(after_bracket) = authority.strip_prefix('[') {
+            after_bracket
+                .split_once("]:")
+                .is_some_and(|(_, p)| p.parse::<u16>().is_ok())
+        } else {
+            authority
+                .rsplit_once(':')
+                .is_some_and(|(_, p)| p.parse::<u16>().is_ok())
+        };
+        if has_port {
+            trimmed.trim_end_matches('/').to_string()
+        } else {
+            format!("{}:{}", trimmed.trim_end_matches('/'), port)
+        }
+    } else {
+        let schema = if port == 443 { "https" } else { "http" };
+        let host = trimmed.trim_matches(['[', ']']);
+        if host.contains(':') {
+            format!("{schema}://[{host}]:{port}")
+        } else {
+            format!("{schema}://{host}:{port}")
+        }
+    }
+}
+
+#[cfg(feature = "outbound-rog")]
 pub async fn init_client(
     endpoint: String,
     dns_client: SyncDnsClient,
@@ -93,7 +126,15 @@ pub async fn init_client(
     custom_connector: bool,
     client_options: ClientOptions,
 ) -> Result<RogServiceClient<Channel>, tonic::transport::Error> {
-    let mut endpoint = Endpoint::new(endpoint)?;
+    let mut endpoint = Endpoint::new(endpoint)?
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(10))
+        .initial_stream_window_size(8 * 1024 * 1024)
+        .initial_connection_window_size(16 * 1024 * 1024)
+        .buffer_size(1024)
+        .tcp_keepalive(Some(Duration::from_secs(60)))
+        .tcp_keepalive_interval(Some(Duration::from_secs(20)))
+        .tcp_keepalive_retries(Some(3));
     if client_options.keep_alive {
         endpoint = endpoint
             .http2_keep_alive_interval(Duration::from_secs(client_options.keep_alive_interval_secs))

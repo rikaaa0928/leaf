@@ -6,6 +6,8 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 #[cfg(feature = "outbound-rog-tcp")]
+use bytes::Bytes;
+#[cfg(feature = "outbound-rog-tcp")]
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 
 #[cfg(feature = "outbound-rog-tcp")]
@@ -44,20 +46,23 @@ fn spawn_bridge(stream: AnyStream, bridge: DuplexStream, password: String, encry
                     break;
                 }
             };
-            let mut payload = res.payload;
+            let payload = res.payload;
             if payload.is_empty() {
                 break;
             }
             if encrypt {
-                payload = match decrypt_bytes(&payload, &downlink_password) {
+                let decrypted = match decrypt_bytes(&payload, &downlink_password) {
                     Ok(payload) => payload,
                     Err(err) => {
                         tracing::debug!("rog_tcp downlink decrypt failed: {}", err);
                         break;
                     }
                 };
-            }
-            if let Err(err) = bridge_writer.write_all(&payload).await {
+                if let Err(err) = bridge_writer.write_all(&decrypted).await {
+                    tracing::debug!("rog_tcp downlink write failed: {}", err);
+                    break;
+                }
+            } else if let Err(err) = bridge_writer.write_all(&payload).await {
                 tracing::debug!("rog_tcp downlink write failed: {}", err);
                 break;
             }
@@ -80,14 +85,14 @@ fn spawn_bridge(stream: AnyStream, bridge: DuplexStream, password: String, encry
             }
             let payload = if encrypt {
                 match encrypt_bytes(&buf[..n], &password) {
-                    Ok(payload) => payload,
+                    Ok(payload) => Bytes::from(payload),
                     Err(err) => {
                         tracing::debug!("rog_tcp uplink encrypt failed: {}", err);
                         break;
                     }
                 }
             } else {
-                buf[..n].to_vec()
+                Bytes::copy_from_slice(&buf[..n])
             };
             let req = StreamReq {
                 auth: String::new(),

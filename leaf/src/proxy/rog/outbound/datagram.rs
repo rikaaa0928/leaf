@@ -13,7 +13,7 @@ use crate::proxy::rog::datagram::RogDatagram;
 #[cfg(feature = "outbound-rog")]
 use crate::proxy::rog::protocol::rog::rog_service_client::RogServiceClient;
 #[cfg(feature = "outbound-rog")]
-use crate::proxy::rog::util::{init_client, ClientOptions};
+use crate::proxy::rog::util::{format_endpoint, init_client, ClientOptions};
 #[cfg(feature = "outbound-rog")]
 use crate::{proxy::*, session::Session};
 
@@ -44,8 +44,7 @@ impl OutboundDatagramHandler for Handler {
         _sess: &'a Session,
         _transport: Option<OutboundTransport<AnyStream, AnyOutboundDatagram>>,
     ) -> io::Result<AnyOutboundDatagram> {
-        let schema = if self.port == 443 { "https" } else { "http" };
-        let endpoint = format!("{}://{}:{}", schema, self.address, self.port);
+        let endpoint = format_endpoint(&self.address, self.port);
         let dns_client = self.dns_client.clone();
         let port = self.port;
 

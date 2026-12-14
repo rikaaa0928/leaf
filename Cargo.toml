@@ -24,7 +24,3 @@ strip = "none"
 opt-level = 0
 debug = true
 
-[patch.crates-io]
-h3 = { git = "https://github.com/hyperium/h3.git", rev = "14a14224242862de31e780a7907fe8839b893fd6" }
-h3-quinn = { git = "https://github.com/hyperium/h3.git", rev = "14a14224242862de31e780a7907fe8839b893fd6" }
-

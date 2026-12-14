@@ -6,7 +6,7 @@ use crate::proxy::rog::protocol::rog::rog_service_client::RogServiceClient;
 #[cfg(feature = "outbound-rog")]
 use crate::proxy::rog::stream::RogStream;
 #[cfg(feature = "outbound-rog")]
-use crate::proxy::rog::util::{init_client, ClientOptions};
+use crate::proxy::rog::util::{format_endpoint, init_client, ClientOptions};
 #[cfg(feature = "outbound-rog")]
 use crate::{proxy::*, session::*};
 #[cfg(feature = "outbound-rog")]
@@ -39,10 +39,9 @@ impl OutboundStreamHandler for Handler {
         _lhs: Option<&mut AnyStream>,
         _stream: Option<AnyStream>,
     ) -> io::Result<AnyStream> {
-        let schema = if self.port == 443 { "https" } else { "http" };
         let address = self.address.clone();
         let port = self.port;
-        let endpoint = format!("{}://{}:{}", schema, address, port);
+        let endpoint = format_endpoint(&address, port);
         let dns_client = self.dns_client.clone();
         let password = self.password.clone();
 

@@ -16,6 +16,8 @@ pub const H3_RAW_UDP_PATH: &str = "/moe.rikaaa0928.rog.RogService/RawUdp";
 
 #[cfg(feature = "outbound-rog-h3")]
 pub const MAX_LPM_FRAME_SIZE: usize = 16 * 1024 * 1024;
+#[cfg(feature = "outbound-rog-h3")]
+const DECODER_SHRINK_THRESHOLD: usize = 256 * 1024;
 
 #[cfg(feature = "outbound-rog-h3")]
 pub const ATYP_SAME: u8 = 0x00;
@@ -28,9 +30,13 @@ pub const ATYP_IPV6: u8 = 0x04;
 
 /// Standard 5-byte gRPC Length-Prefixed-Message (LPM) decoder:
 /// `[Compressed-Flag (1B = 0x00)][Message-Length (4B u32 BE)][Payload]`
+///
+/// Includes a zero-copy `Bytes` fast path when incoming chunks align cleanly
+/// with one or more complete LPM frames.
 #[cfg(feature = "outbound-rog-h3")]
 #[derive(Default)]
 pub struct LpmDecoder {
+    pending: Option<Bytes>,
     buf: BytesMut,
 }
 
@@ -38,15 +44,66 @@ pub struct LpmDecoder {
 impl LpmDecoder {
     pub fn new() -> Self {
         Self {
-            buf: BytesMut::with_capacity(64 * 1024),
+            pending: None,
+            buf: BytesMut::new(),
         }
     }
 
+    #[cfg(test)]
     pub fn push(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        if let Some(pending) = self.pending.take() {
+            self.buf.extend_from_slice(&pending);
+        }
         self.buf.extend_from_slice(data);
     }
 
+    pub fn push_bytes(&mut self, chunk: Bytes) {
+        if chunk.is_empty() {
+            return;
+        }
+        if self.buf.is_empty() && self.pending.is_none() {
+            self.pending = Some(chunk);
+            return;
+        }
+        if let Some(pending) = self.pending.take() {
+            self.buf.extend_from_slice(&pending);
+        }
+        self.buf.extend_from_slice(&chunk);
+    }
+
     pub fn next_frame(&mut self) -> io::Result<Option<Bytes>> {
+        if let Some(mut pending) = self.pending.take() {
+            if pending.len() < 5 {
+                self.buf.extend_from_slice(&pending);
+                return Ok(None);
+            }
+            let len =
+                u32::from_be_bytes([pending[1], pending[2], pending[3], pending[4]]) as usize;
+            if len > MAX_LPM_FRAME_SIZE {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!(
+                        "LPM frame length {} exceeds max {}",
+                        len, MAX_LPM_FRAME_SIZE
+                    ),
+                ));
+            }
+            let total = 5 + len;
+            if pending.len() < total {
+                self.buf.extend_from_slice(&pending);
+                return Ok(None);
+            }
+            pending.advance(5);
+            let frame = pending.split_to(len);
+            if !pending.is_empty() {
+                self.pending = Some(pending);
+            }
+            return Ok(Some(frame));
+        }
+
         if self.buf.len() < 5 {
             return Ok(None);
         }
@@ -55,14 +112,21 @@ impl LpmDecoder {
         if len > MAX_LPM_FRAME_SIZE {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
-                format!("LPM frame length {} exceeds max {}", len, MAX_LPM_FRAME_SIZE),
+                format!(
+                    "LPM frame length {} exceeds max {}",
+                    len, MAX_LPM_FRAME_SIZE
+                ),
             ));
         }
         if self.buf.len() < 5 + len {
             return Ok(None);
         }
         self.buf.advance(5);
-        Ok(Some(self.buf.split_to(len).freeze()))
+        let frame = self.buf.split_to(len).freeze();
+        if self.buf.is_empty() && self.buf.capacity() > DECODER_SHRINK_THRESHOLD {
+            self.buf = BytesMut::new();
+        }
+        Ok(Some(frame))
     }
 }
 
@@ -74,6 +138,20 @@ pub fn encode_lpm_frame(payload: &[u8]) -> Bytes {
     out.put_u32(payload.len() as u32);
     out.extend_from_slice(payload);
     out.freeze()
+}
+
+/// Encode raw payload into a reusable `BytesMut` scratch buffer to minimize heap allocations.
+#[cfg(feature = "outbound-rog-h3")]
+pub fn encode_lpm_frame_into(scratch: &mut BytesMut, payload: &[u8]) -> Bytes {
+    scratch.clear();
+    let needed = 5 + payload.len();
+    if scratch.capacity() < needed {
+        scratch.reserve(needed);
+    }
+    scratch.put_u8(0x00);
+    scratch.put_u32(payload.len() as u32);
+    scratch.extend_from_slice(payload);
+    scratch.split().freeze()
 }
 
 #[cfg(feature = "outbound-rog-h3")]
@@ -287,5 +365,34 @@ mod tests {
             decode_udp_packet_frame(dec.next_frame().unwrap().unwrap(), &mut dec_last).unwrap();
         assert_eq!(addr2.to_string(), "8.8.8.8:53");
         assert_eq!(&data2[..], b"query2");
+    }
+
+    #[test]
+    fn test_lpm_zero_copy_bytes_fast_path() {
+        let mut scratch = BytesMut::with_capacity(64);
+        let f1 = encode_lpm_frame_into(&mut scratch, b"alpha");
+        let f2 = encode_lpm_frame_into(&mut scratch, b"beta-payload");
+
+        let mut combined = BytesMut::with_capacity(f1.len() + f2.len());
+        combined.extend_from_slice(&f1);
+        combined.extend_from_slice(&f2);
+        let packed = combined.freeze();
+
+        let mut dec = LpmDecoder::new();
+        dec.push_bytes(packed.clone());
+        let d1 = dec.next_frame().unwrap().unwrap();
+        let d2 = dec.next_frame().unwrap().unwrap();
+        assert_eq!(&d1[..], b"alpha");
+        assert_eq!(&d2[..], b"beta-payload");
+        assert!(dec.next_frame().unwrap().is_none());
+
+        // Partial + remainder across push_bytes boundary
+        let split_at = f1.len() + 3;
+        dec.push_bytes(packed.slice(..split_at));
+        assert_eq!(&dec.next_frame().unwrap().unwrap()[..], b"alpha");
+        assert!(dec.next_frame().unwrap().is_none());
+        dec.push_bytes(packed.slice(split_at..));
+        assert_eq!(&dec.next_frame().unwrap().unwrap()[..], b"beta-payload");
+        assert!(dec.next_frame().unwrap().is_none());
     }
 }

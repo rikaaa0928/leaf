@@ -91,7 +91,7 @@ impl OutboundDatagramRecvHalf for RogH3DatagramRecvHalf {
                     match res? {
                         Some(chunk) => {
                             if !chunk.is_empty() {
-                                self.decoder.push(&chunk);
+                                self.decoder.push_bytes(chunk);
                             }
                         }
                         None => {

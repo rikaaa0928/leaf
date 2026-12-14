@@ -2,9 +2,13 @@
 use std::io;
 #[cfg(feature = "outbound-rog")]
 use std::sync::Arc;
+#[cfg(feature = "outbound-rog")]
+use std::time::Duration;
 
 #[cfg(feature = "outbound-rog")]
 use async_trait::async_trait;
+#[cfg(feature = "outbound-rog")]
+use bytes::Bytes;
 #[cfg(feature = "outbound-rog")]
 use tokio::sync::{mpsc, Mutex, Notify};
 #[cfg(feature = "outbound-rog")]
@@ -48,9 +52,9 @@ impl RogDatagram {
         let rx_stream = ReceiverStream::new(rx);
         let request = Request::new(rx_stream);
 
-        let response = client
-            .udp(request)
+        let response = tokio::time::timeout(Duration::from_secs(10), client.udp(request))
             .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ROG udp stream open timed out"))?
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
 
         let response_stream = response.into_inner();
@@ -129,7 +133,7 @@ impl OutboundDatagramSendHalf for RogDatagramSendHalf {
 
         let req = UdpReq {
             auth: self.password.clone(),
-            payload: Some(buf.to_vec()),
+            payload: Some(Bytes::copy_from_slice(buf)),
             dst_addr: Some(addr_str),
             dst_port: Some(port),
             src_addr: Some("0.0.0.0".to_string()), // Will be set by server
